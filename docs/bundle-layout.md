@@ -50,6 +50,11 @@ Linux UAPI headers need a Linux host (Kbuild) and are mandatory: libc++ includes
 `<linux/futex.h>`. `--kernel-headers-dir` lets a macOS/Windows developer reuse
 headers generated elsewhere.
 
+Eight netfilter headers differ from another header only in the case of their
+name (`xt_CONNMARK.h` / `xt_connmark.h`...). macOS and Windows cannot hold both,
+so the variant with capitals is removed from the sysroot of every host. Only
+iptables front ends use them.
+
 ## Why static only
 
 musl is built with `--disable-shared`: the devices run static binaries and a

@@ -135,6 +135,31 @@ fi
 # linux/futex.h is what libc++ (atomic.cpp) includes: check it is really there.
 [ -f "$SYSROOT/usr/include/linux/futex.h" ] || die "kernel headers were not installed"
 
+# drop_case_collisions DIR: remove the files whose names differ only in case.
+#
+# The Linux UAPI headers contain pairs such as xt_CONNMARK.h / xt_connmark.h
+# (netfilter targets and matches). macOS and Windows file systems are case
+# insensitive: there one file of each pair silently overwrites the other, so the
+# bundles of those hosts would differ from the Linux ones and be incomplete.
+# The variant with capitals is removed on EVERY host; these headers only serve
+# iptables front ends, which the analyser does not use. Anything that is not
+# such a pair (no all-lowercase member) stops the build for review.
+drop_case_collisions() {
+  local dir="$1" path name
+  find "$dir" -type f | awk '{ key = tolower($0); n[key]++; list[key] = list[key] "\n" $0 }
+    END { for (k in n) if (n[k] > 1) print list[k] }' | while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    name="${path##*/}"
+    if [ "$name" != "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" ]; then
+      rm -f "$path"
+      log "removed ${path#"$dir"/} (differs only in case from another header)"
+    fi
+  done
+  [ -z "$(find "$dir" -type f | tr '[:upper:]' '[:lower:]' | sort | uniq -d)" ] \
+    || die "file names differing only in case remain under $dir"
+}
+drop_case_collisions "$SYSROOT/usr/include"
+
 # ---------------------------------------------------------------------------
 # 3. LLVM runtimes: compiler-rt builtins, libunwind, libc++abi, libc++.
 # ---------------------------------------------------------------------------
