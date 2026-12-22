@@ -1,0 +1,10 @@
+# Local build outputs of the scripts.
+/dist/
+/work/
+/bundle/
+/llvm/
+/sysroot/
+# Python bytecode
+__pycache__/
+# macOS Finder metadata
+.DS_Store

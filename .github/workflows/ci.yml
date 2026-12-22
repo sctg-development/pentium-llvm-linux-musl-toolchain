@@ -1,0 +1,588 @@
+# Build, smoke-test, package and attest the i586 (no SSE) LLVM/musl toolchain
+# on every supported host; on a `vX.Y.Z` tag, also publish the GitHub release
+# and the multi-platform Docker image.
+#
+# Pipeline shape (the "why"):
+#
+#   check ──► llvm (x5 hosts: clang+lld built from source) ──┐
+#        └──► sysroot (once, Linux: musl, kernel headers,    ├──► bundle (x5)
+#             compiler-rt, libc++; built with the Linux clang) ┘     │
+#                                                                    ▼
+#                                           release ──► docker ──► docker-attest
+#
+# * LLVM publishes no binaries for macOS or Windows x64, so the host tools are
+#   compiled from the pinned source on each host. That takes 1-3 hours, hence
+#   a cache for branch builds (see below).
+# * The target side (musl, libc++, compiler-rt) is host independent, so it is
+#   built ONCE and shared: every archive of a release carries the very same
+#   bytes, and the release job verifies it from the manifests.
+#
+# Supply-chain rules applied throughout:
+# * every third-party action is pinned to a full commit SHA (the tag is in
+#   the trailing comment; Dependabot keeps both up to date);
+# * the default token is read-only, jobs widen it only where needed;
+# * every published binary (archives, SHA256SUMS, Docker image) gets a SLSA
+#   build-provenance attestation, verifiable with `gh attestation verify`.
+name: CI
+
+# Triggers: every push to main (to keep the build cache warm and the artifacts
+# fresh), release tags (the only runs that publish anything), pull requests
+# (build and test, but no attestation: forks get no OIDC token) and a manual
+# button to rerun the pipeline, for example after a runner image change.
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege by default: jobs that publish or attest widen it locally, so
+# a compromised build step of a branch run cannot write to the repository.
+permissions:
+  contents: read
+
+# A newer push on the same branch makes the running build pointless; release
+# tags are never cancelled so that a release cannot end up half-published.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Fast gate: pins, tag/VERSION/CHANGELOG consistency and script lint, so
+  # that a typo fails in seconds instead of after hours of compilation.
+  # ---------------------------------------------------------------------------
+  check:
+    name: Check pins and scripts
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # persist-credentials: false keeps the token out of .git/config: no step
+      # of this workflow needs to push, and a leaked token is worth nothing.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # TAG is empty on branch and PR builds: only the pins are checked then.
+      - name: Check pins (and the release tag on tag pushes)
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: scripts/check-pins.sh "$TAG"
+
+      - name: Compute the bundle version
+        id: version
+        # Tags publish X.Y.Z; any other build is a pre-release of the next
+        # version, suffixed with the commit so that archives are traceable.
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(tr -d ' \r\n' < VERSION)-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Bundle version: $version" >> "$GITHUB_STEP_SUMMARY"
+
+      # The scripts run on five hosts through Bash 3.2 (macOS) to Git Bash;
+      # shellcheck catches the portability traps before hours of CI are spent.
+      - name: Lint shell scripts
+        # shellcheck ships with the Ubuntu runner images; install it only if
+        # a future image drops it.
+        run: |
+          command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
+          shellcheck -x -P SCRIPTDIR scripts/*.sh env/env.sh
+
+      # The writer only runs after the long builds; catch syntax errors now.
+      - name: Check the manifest writer compiles
+        run: python3 -m py_compile scripts/write_manifest.py
+
+  # ---------------------------------------------------------------------------
+  # Host tools: clang, lld and the llvm-* binutils, built from source natively
+  # on each host (they only have to run there).
+  # ---------------------------------------------------------------------------
+  llvm:
+    name: LLVM ${{ matrix.host }}
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    # A cold build takes 1-3 hours depending on the runner; 6 hours is the
+    # platform maximum. The timeout only guards against a hang.
+    timeout-minutes: 345
+    # fail-fast off: a failure on one host must not hide the state of the
+    # others (useful when a runner image changes under us).
+    strategy:
+      fail-fast: false
+      matrix:
+        # Runner labels verified against actions/runner-images on 2026-12-21.
+        # macos-15-intel is the last Intel macOS image; macos-latest is arm64.
+        include:
+          - host: x86_64-apple-darwin
+            runner: macos-15-intel
+          - host: aarch64-apple-darwin
+            runner: macos-latest
+          - host: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - host: x86_64-unknown-linux-gnu
+            runner: ubuntu-26.04
+          - host: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+    defaults:
+      run:
+        # Git Bash on Windows: the same scripts run on every host.
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Directories live outside the checkout so that nothing built can leak
+      # into the repository tree. Windows uses the D: drive: it is large and
+      # its short path keeps LLVM's deep source tree under MAX_PATH.
+      - name: Prepare directories
+        run: |
+          if command -v cygpath >/dev/null; then base=/d/w; else base="$RUNNER_TEMP"; fi
+          mkdir -p "$base"
+          {
+            echo "LLVM_DIR=$base/llvm"
+            echo "WORK_DIR=$base/work"
+          } >> "$GITHUB_ENV"
+
+      # Branch and PR builds reuse an identical earlier build (the key hashes
+      # every input of the build). Release tags NEVER restore it, so that
+      # published archives are always compiled from scratch in their own run.
+      # Why a cache at all: a cold LLVM build is 1-3 hours per host, which would
+      # make every CI iteration unaffordable. Why it is safe: the key hashes
+      # the pins, the build script and the shared helpers, so a restored tree is
+      # exactly what a fresh build of the same inputs would produce. Compiler or
+      # runner image upgrades are the one input not hashed; bumping the key
+      # prefix (llvm-v2-...) invalidates everything when that matters.
+      - name: Restore the LLVM build cache
+        id: cache
+        if: github.ref_type != 'tag'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.LLVM_DIR }}
+          key: llvm-${{ matrix.host }}-${{ hashFiles('toolchain/versions.env', 'scripts/build-llvm.sh', 'scripts/lib.sh') }}
+
+      # The scripts are the single entry point for every host: the YAML only
+      # chooses directories and, on Windows, the shell that provides MSVC.
+      - name: Build LLVM (Unix)
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        run: scripts/build-llvm.sh --prefix "$LLVM_DIR" --work "$WORK_DIR"
+
+      # with-msvc.cmd loads the Visual Studio environment for this command
+      # only (see the script for why not through GITHUB_ENV).
+      - name: Build LLVM (Windows)
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: cmd
+        run: scripts\with-msvc.cmd bash scripts/build-llvm.sh --prefix "%LLVM_DIR%" --work "%WORK_DIR%"
+
+      # Saved only after a successful build: a half-built tree never poisons
+      # the cache. A cache hit skips the build and this save: nothing to store.
+      - name: Save the LLVM build cache
+        if: github.ref_type != 'tag' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.LLVM_DIR }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # tar preserves the symlinks of the Unix install (clang -> clang-23);
+      # upload-artifact would flatten or reject them.
+      - name: Archive the install tree
+        run: |
+          mkdir -p dist
+          tar -cf - -C "$LLVM_DIR" . | xz -T0 -3 > "dist/llvm-${{ matrix.host }}.tar.xz"
+          ls -l dist
+
+      - name: Upload the LLVM install tree
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llvm-${{ matrix.host }}
+          path: dist/llvm-${{ matrix.host }}.tar.xz
+          if-no-files-found: error
+          # Already xz compressed.
+          compression-level: 0
+
+  # ---------------------------------------------------------------------------
+  # Target side, built ONCE: musl, Linux UAPI headers, compiler-rt, libunwind,
+  # libc++abi and libc++, compiled by the freshly built Linux clang.
+  # ---------------------------------------------------------------------------
+  sysroot:
+    name: Target sysroot (musl + runtimes)
+    needs: llvm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      # The sysroot scripts and pins come from the checked-out commit; the
+      # compiler comes from the artifact of THIS run, so both always match.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only the Linux x64 clang is needed: the sysroot is host independent, so
+      # building it with any one host's compiler gives the same bytes, and the
+      # runner for it is the one with the most disk and the fastest startup.
+      - name: Download the Linux x64 LLVM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: llvm-x86_64-unknown-linux-gnu
+          path: dist
+
+      # Order inside build-sysroot.sh: musl, Linux headers, compiler-rt/libunwind/
+      # libc++abi/libc++, then an instruction audit that fails this job (and
+      # therefore all five bundles) before any archive is produced.
+      - name: Build the sysroot
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm"
+          tar -xJf dist/llvm-x86_64-unknown-linux-gnu.tar.xz -C "$RUNNER_TEMP/llvm"
+          scripts/build-sysroot.sh --llvm "$RUNNER_TEMP/llvm" \
+            --out "$RUNNER_TEMP/sysroot" --work "$RUNNER_TEMP/work"
+          tar -cf - -C "$RUNNER_TEMP/sysroot" . | xz -T0 -6 > dist/sysroot.tar.xz
+
+      - name: Upload the sysroot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sysroot
+          path: dist/sysroot.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  # ---------------------------------------------------------------------------
+  # One bundle per host: host tools + the shared sysroot, then tests on the
+  # EXTRACTED archive, exactly what users download.
+  #
+  # Each host runs the same smoke test natively, so a problem that only exists
+  # on one platform (path handling in Git Bash, a missing symlink in the Windows
+  # zip, a macOS deployment target) fails the matching job and nothing else.
+  # ---------------------------------------------------------------------------
+  bundle:
+    name: Bundle ${{ matrix.host }}
+    needs: [check, llvm, sysroot]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write      # OIDC token for the Sigstore signing certificate
+      attestations: write  # store the attestation in the repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: x86_64-apple-darwin
+            runner: macos-15-intel
+          - host: aarch64-apple-darwin
+            runner: macos-latest
+          - host: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - host: x86_64-unknown-linux-gnu
+            runner: ubuntu-26.04
+          - host: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+    defaults:
+      run:
+        shell: bash
+    # Read by assemble-bundle.sh (--version) and write_manifest.py (commit).
+    env:
+      BUNDLE_VERSION: ${{ needs.check.outputs.version }}
+      GIT_COMMIT: ${{ github.sha }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare directories
+        # RUNNER_TEMP is a Windows path on Windows; Bash wants a POSIX one.
+        run: |
+          temp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then temp="$(cygpath -u "$RUNNER_TEMP")"; fi
+          {
+            echo "BUNDLE_DIR=$temp/bundle"
+            echo "EXTRACT_DIR=$temp/extract"
+            echo "INPUT_DIR=$temp/input"
+          } >> "$GITHUB_ENV"
+
+      # Brace pattern: exactly this host's LLVM plus the shared sysroot, never
+      # the four other hosts' (hundreds of MB each).
+      - name: Download the host LLVM and the sysroot
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{llvm-${{ matrix.host }},sysroot}"
+          path: dl
+          merge-multiple: true
+
+      # Unix archives keep the symlinks of the LLVM install (clang -> clang-23);
+      # that is why these artifacts are tarballs and not plain uploaded trees.
+      - name: Unpack the inputs
+        run: |
+          mkdir -p "$INPUT_DIR/llvm" "$INPUT_DIR/sysroot"
+          tar -xJf "dl/llvm-${{ matrix.host }}.tar.xz" -C "$INPUT_DIR/llvm"
+          tar -xJf dl/sysroot.tar.xz -C "$INPUT_DIR/sysroot"
+          rm -rf dl
+
+      # Merges the host tools and the sysroot, creates the target-named wrappers
+      # and writes MANIFEST.json (with the target-files digest checked at release).
+      - name: Assemble the bundle
+        run: |
+          scripts/assemble-bundle.sh --llvm "$INPUT_DIR/llvm" --sysroot "$INPUT_DIR/sysroot" \
+            --prefix "$BUNDLE_DIR" --version "$BUNDLE_VERSION"
+
+      # package.sh prints the archive path; it is exposed as a step output so
+      # that the following steps never guess file names.
+      - name: Package
+        id: package
+        run: |
+          archive="$(scripts/package.sh "$BUNDLE_DIR" dist)"
+          echo "archive=dist/$(basename "$archive")" >> "$GITHUB_OUTPUT"
+          echo "base=$(basename "$archive" | sed -E 's/\.(tar\.xz|zip)$//')" >> "$GITHUB_OUTPUT"
+          # Free the runner disk before extracting a second copy.
+          rm -rf "$INPUT_DIR" "$BUNDLE_DIR"
+
+      # Extracting to another directory proves relocatability and tests
+      # exactly what users download, not the build tree. This is the gate of
+      # the product promise: C and C++ programs built with the archive must be
+      # static 32-bit ELFs without any SSE/SSE2/CMOV instruction, libraries
+      # included. On the Linux x64 runner they are also executed.
+      - name: Smoke-test the extracted archive
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          BASE: ${{ steps.package.outputs.base }}
+        run: |
+          mkdir -p "$EXTRACT_DIR"
+          case "$ARCHIVE" in
+            *.zip) 7z x -bd -o"$(cygpath -w "$EXTRACT_DIR")" "$ARCHIVE" >/dev/null ;;
+            *)     tar -xJf "$ARCHIVE" -C "$EXTRACT_DIR" ;;
+          esac
+          scripts/smoke-test.sh "$EXTRACT_DIR/$BASE"
+          native="$EXTRACT_DIR/$BASE"
+          if command -v cygpath >/dev/null; then native="$(cygpath -w "$native")"; fi
+          echo "EXTRACTED_NATIVE=$native" >> "$GITHUB_ENV"
+
+      # The bash smoke test covered env.sh; the two Windows-only activation
+      # scripts are exercised here in their own shells.
+      - name: Activation script (PowerShell)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          . (Join-Path $env:EXTRACTED_NATIVE 'env.ps1')
+          i586-unknown-linux-musl-clang --version
+          if ($LASTEXITCODE) { exit 1 }
+          if ($env:CARGO_TARGET_I586_UNKNOWN_LINUX_MUSL_LINKER -ne 'i586-unknown-linux-musl-clang') { exit 1 }
+
+      - name: Activation script (cmd.exe)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "%EXTRACTED_NATIVE%\env.cmd"
+          i586-unknown-linux-musl-clang++ --version || exit /b 1
+          echo Bundle %PENTIUM_LLVM_VERSION%
+
+      # One artifact per host; the release job merges them by name pattern.
+      # Kept as a workflow artifact on every build, so a failing release job
+      # can be investigated without rebuilding for hours.
+      - name: Upload the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-${{ matrix.host }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+      # The attestation binds the archive's sha256 to this repository, commit,
+      # workflow and run; users check it with `gh attestation verify`.
+      - name: Attest build provenance
+        # Pull requests (possibly from forks) get no OIDC token; every other
+        # build is attested, so even a main-branch artifact can be verified.
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.package.outputs.archive }}
+
+  # ---------------------------------------------------------------------------
+  # GitHub release (tags only), once every host built and passed its tests.
+  #
+  # `needs: bundle` means a single red host blocks the whole release: partial
+  # releases (four archives out of five) are never published.
+  # ---------------------------------------------------------------------------
+  release:
+    name: GitHub release
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write      # create the release and upload assets
+      id-token: write
+      attestations: write
+    # The Docker image downloads the Linux archives of this release and pins
+    # their digests, which are therefore exposed here.
+    outputs:
+      sha_amd64: ${{ steps.sums.outputs.sha_amd64 }}
+      sha_arm64: ${{ steps.sums.outputs.sha_arm64 }}
+    steps:
+      # Only CHANGELOG.md and scripts are needed; gh uses GH_TOKEN, so the
+      # checkout credentials can still be dropped.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # merge-multiple flattens the five bundle-<host> artifacts into dist/,
+      # which is possible because every file name already contains the host.
+      # Five archives expected: three Unix tarballs plus the Windows zip and
+      # the arm64 Linux one; the check below fails if any host is missing.
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundle-*
+          path: dist
+          merge-multiple: true
+
+      # The central claim of the design: the target side (musl, libc++,
+      # compiler-rt, kernel headers) is byte-identical in the five archives.
+      # Each MANIFEST.json carries a digest over those files; they must agree.
+      - name: Check that all hosts ship the same target files
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys, tarfile, zipfile
+          digests = {}
+          for path in sorted(glob.glob("dist/*.tar.xz") + glob.glob("dist/*.zip")):
+              if path.endswith(".zip"):
+                  with zipfile.ZipFile(path) as z:
+                      name = next(n for n in z.namelist() if n.endswith("/MANIFEST.json") and n.count("/") == 1)
+                      data = z.read(name)
+              else:
+                  with tarfile.open(path) as t:
+                      name = next(n for n in t.getnames() if n.endswith("/MANIFEST.json") and n.count("/") == 1)
+                      data = t.extractfile(name).read()
+              digests[path] = json.loads(data)["target_files"]["digest_sha256"]
+              print(digests[path], path)
+          if len(set(digests.values())) != 1 or len(digests) != 5:
+              sys.exit(f"target files differ between hosts (or a host is missing): {digests}")
+          PY
+
+      - name: Combined checksum file
+        # One SHA256SUMS for the whole release; re-verified here so that a
+        # corrupted artifact transfer cannot be published.
+        working-directory: dist
+        run: |
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -l
+
+      - name: Digests of the Linux archives (for the Docker image)
+        id: sums
+        working-directory: dist
+        run: |
+          echo "sha_amd64=$(cut -d' ' -f1 ./*-x86_64-unknown-linux-gnu.tar.xz.sha256)" >> "$GITHUB_OUTPUT"
+          echo "sha_arm64=$(cut -d' ' -f1 ./*-aarch64-unknown-linux-gnu.tar.xz.sha256)" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the checksum file
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/SHA256SUMS
+
+      # awk instead of a changelog action: one less third-party dependency
+      # for a ten-line text extraction.
+      - name: Release notes from CHANGELOG.md
+        # Copy the "## [X.Y.Z]" section (check-pins.sh guaranteed it exists).
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          v="${VERSION#v}"
+          awk -v v="$v" '
+            $0 ~ "^## \\[" v "\\]" { keep = 1; next }
+            keep && /^## \[/       { exit }
+            keep                   { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      # --verify-tag makes gh fail instead of silently creating a tag when the
+      # pushed tag is missing; the glob list covers both archive formats, the
+      # per-archive .sha256 files and the combined SHA256SUMS.
+      # From here the release is public. Every step above can fail without
+      # leaving anything behind, which is why publication comes last.
+      - name: Publish the release
+        # The gh CLI (preinstalled) avoids a third-party release action.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --verify-tag \
+            --title "Pentium LLVM Linux musl toolchain ${TAG#v}" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            dist/*.tar.xz dist/*.zip dist/*.sha256 dist/SHA256SUMS
+
+  # ---------------------------------------------------------------------------
+  # Docker image (tags only). The image is assembled from the Linux archives
+  # of the release just published (no second, multi-hour LLVM build); the
+  # reusable workflow runs natively on amd64 and arm64.
+  # ---------------------------------------------------------------------------
+  docker:
+    name: Docker image
+    needs: [check, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    # GitHub validates the permissions requested by *every* job of a called
+    # workflow, including its optional binary-release job, so the caller must
+    # grant them even though that job is disabled here (extract-binary off).
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    # Reusable workflow (job-level `uses`), not a step action: it runs its
+    # own amd64/arm64 build jobs and a merge job, and exposes the digest of
+    # the merged multi-platform manifest as the `image-digest` output.
+    uses: sctg-development/build-multi-arch-docker-action/.github/workflows/build.yml@23672aaf1d55a3e02da758eeac1cdd0a59f65da8 # v2
+    with:
+      dockerfile: Dockerfile
+      image: sctg/pentium-llvm-linux-musl-toolchain
+      # Unique per run so that concurrent tag pipelines never exchange digests.
+      artifact-prefix: toolchain-${{ github.run_id }}
+      # docker/metadata-action syntax: X.Y.Z from the git tag, plus latest.
+      tags: |
+        type=semver,pattern={{version}}
+        type=raw,value=latest
+      # The Dockerfile downloads the release archive of its own architecture
+      # and refuses it unless its sha256 matches the value computed by this
+      # run, not the one stored next to the download.
+      build-args: |
+        BUNDLE_VERSION=${{ needs.check.outputs.version }}
+        SHA256_AMD64=${{ needs.release.outputs.sha_amd64 }}
+        SHA256_ARM64=${{ needs.release.outputs.sha_arm64 }}
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      # The reusable workflow names its secret DOCKER_PASSWORD; the
+      # organisation stores a Docker Hub personal access token as DOCKER_PAT.
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PAT }}
+
+  # Separate job because the reusable workflow does not attest the image
+  # itself (its `attest` input only covers extracted binaries) and a
+  # caller cannot append steps to a called workflow's jobs.
+  docker-attest:
+    name: Attest the Docker image
+    needs: docker
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write  # storage record linking the attestation to Docker Hub
+    steps:
+      - name: Log in to Docker Hub
+        # push-to-registry stores the attestation next to the image, which
+        # requires write access to the repository on Docker Hub.
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PAT }}
+
+      - name: Attest build provenance
+        # image-digest is the digest of the multi-platform manifest list
+        # (output of the reusable workflow's merge job), so the attestation
+        # covers both architectures and every tag pointing at it.
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: index.docker.io/sctg/pentium-llvm-linux-musl-toolchain
+          subject-digest: ${{ needs.docker.outputs.image-digest }}
+          push-to-registry: true
