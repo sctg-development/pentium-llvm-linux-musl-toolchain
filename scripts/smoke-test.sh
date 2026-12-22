@@ -142,9 +142,18 @@ if command -v cmake >/dev/null 2>&1; then
   printf 'cmake_minimum_required(VERSION 3.20)\nproject(cm C)\nadd_executable(cm hello.c)\ntarget_link_libraries(cm m)\n' \
     > "$TMP/cm/CMakeLists.txt"
   cp "$REPO_ROOT/smoke-test/hello.c" "$TMP/cm/"
-  cmake -S "$(native_path "$TMP/cm")" -B "$(native_path "$TMP/cm/build")" \
-    -DCMAKE_TOOLCHAIN_FILE="$(native_path "$PENTIUM_CMAKE_TOOLCHAIN_FILE")" >/dev/null
-  cmake --build "$(native_path "$TMP/cm/build")" >/dev/null
+  # Without an explicit generator CMake picks Visual Studio on Windows, which
+  # cannot drive a Linux cross compiler. Ninja is used whenever it exists (it
+  # is on every CI runner); otherwise the platform default (Unix Makefiles on
+  # macOS/Linux) works. The output is kept so that a failure is diagnosable:
+  # a swallowed CMake log made the first Windows failure impossible to read.
+  generator=()
+  if command -v ninja >/dev/null 2>&1; then generator=(-G Ninja); fi
+  cmake "${generator[@]}" -S "$(native_path "$TMP/cm")" -B "$(native_path "$TMP/cm/build")" \
+    -DCMAKE_TOOLCHAIN_FILE="$(native_path "$PENTIUM_CMAKE_TOOLCHAIN_FILE")" >"$TMP/cmake-configure.log" 2>&1 \
+    || { cat "$TMP/cmake-configure.log"; die "CMake configuration failed"; }
+  cmake --build "$(native_path "$TMP/cm/build")" >"$TMP/cmake-build.log" 2>&1 \
+    || { cat "$TMP/cmake-build.log"; die "CMake build failed"; }
   check_static_i386 "$TMP/cm/build/cm"
 else
   log "cmake not found, CMake integration check skipped"
