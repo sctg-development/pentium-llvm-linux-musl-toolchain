@@ -73,13 +73,18 @@ if [ ! -f "$src/llvm/CMakeLists.txt" ]; then
   rm -rf "$src"
   mkdir -p "$src"
   log "extracting sources"
-  # Two directories of the LLVM tarball hold symlinks whose targets come later
-  # in the archive (test fixtures and an ML helper script). GNU tar on Windows
-  # cannot create them and exits with status 2, which would fail the build for
-  # a purely cosmetic reason: neither is used with tests disabled. They are
-  # excluded on every host so that all hosts build from the same source tree.
+  # Some entries of the LLVM tarball are symlinks whose targets come LATER in
+  # the archive: the clang driver test fixtures and three helper scripts of
+  # llvm/utils/mlgo-utils. GNU tar on Windows cannot create them and exits with
+  # status 2, which would fail the build for a cosmetic reason: none is used
+  # with tests disabled. Only the dangling files are excluded (the mlgo-utils
+  # directory itself is required by llvm/CMakeLists.txt). The same exclusions
+  # apply on every host so that all hosts build from the same source tree.
   tar -xJf "$tarball" -C "$src" --strip-components=1 \
-    --exclude='clang/test/Driver/Inputs' --exclude='llvm/utils/mlgo-utils'
+    --exclude='clang/test/Driver/Inputs' \
+    --exclude='llvm/utils/mlgo-utils/combine_training_corpus.py' \
+    --exclude='llvm/utils/mlgo-utils/extract_ir.py' \
+    --exclude='llvm/utils/mlgo-utils/make_corpus.py'
 fi
 
 # ---------------------------------------------------------------------------
