@@ -5,7 +5,9 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/) (see "Versioning" in README.md).
 The release workflow publishes the section whose heading matches the tag.
 
-## [0.1.0] - 2026-12-21
+## [0.1.1] - 2026-12-22
+
+First published release.
 
 ### Added
 
@@ -29,4 +31,20 @@ The release workflow publishes the section whose heading matches the tag.
   same target files, and a multi-platform Docker image
   `sctg/pentium-llvm-linux-musl-toolchain` (linux/amd64, linux/arm64).
 
-[0.1.0]: https://github.com/sctg-development/pentium-llvm-linux-musl-toolchain/releases/tag/v0.1.0
+### Fixed since the 0.1.0 tag
+
+- Eight netfilter kernel headers whose names differ from another header only in
+  case are no longer shipped: macOS and Windows cannot hold both files.
+- The digest of the target files no longer depends on the host: Windows sorted
+  the same files in another order.
+- The sysroot builds when musl.libc.org does not answer: the source comes from
+  mirrors first, and the signature and the key are stored in the repository. The
+  sha256 pin and the signature are still checked.
+
+## [0.1.0] - 2026-12-21
+
+Tagged but never published: the check that all hosts ship the same target files
+failed. Use 0.1.1.
+
+[0.1.1]: https://github.com/sctg-development/pentium-llvm-linux-musl-toolchain/releases/tag/v0.1.1
+[0.1.0]: https://github.com/sctg-development/pentium-llvm-linux-musl-toolchain/tree/v0.1.0
