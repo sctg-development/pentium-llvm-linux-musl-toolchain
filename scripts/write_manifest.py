@@ -78,7 +78,10 @@ def target_files(bundle: Path, triple: str, major: str) -> list[Path]:
     for root in roots:
         if root.is_dir():
             files.extend(p for p in root.rglob("*") if p.is_file())
-    return sorted(files)
+    # Path objects compare without case on Windows: sorting them would list the
+    # same files in another order there and change the digest. Text sorts the
+    # same way on every host.
+    return sorted(files, key=lambda p: p.relative_to(bundle).as_posix())
 
 
 def target_digest(bundle: Path, triple: str, major: str) -> tuple[str, int]:
