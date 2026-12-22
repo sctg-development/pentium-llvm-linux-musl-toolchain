@@ -73,7 +73,13 @@ if [ ! -f "$src/llvm/CMakeLists.txt" ]; then
   rm -rf "$src"
   mkdir -p "$src"
   log "extracting sources"
-  tar -xJf "$tarball" -C "$src" --strip-components=1
+  # Two directories of the LLVM tarball hold symlinks whose targets come later
+  # in the archive (test fixtures and an ML helper script). GNU tar on Windows
+  # cannot create them and exits with status 2, which would fail the build for
+  # a purely cosmetic reason: neither is used with tests disabled. They are
+  # excluded on every host so that all hosts build from the same source tree.
+  tar -xJf "$tarball" -C "$src" --strip-components=1 \
+    --exclude='clang/test/Driver/Inputs' --exclude='llvm/utils/mlgo-utils'
 fi
 
 # ---------------------------------------------------------------------------
