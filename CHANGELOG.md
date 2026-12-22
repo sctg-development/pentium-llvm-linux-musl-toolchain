@@ -9,7 +9,7 @@ The release workflow publishes the section whose heading matches the tag.
 
 ### Added
 
-- First C/C++ cross toolchain bundle for the legacy NOVASULF hardware
+- First C/C++ cross toolchain bundle for the legacy gen2/gen3 hardware
   (AMD Geode LX800, old Celeron): target `i586-unknown-linux-musl`, static
   32-bit x86 binaries without SSE, SSE2 or CMOV.
 - LLVM 23.1.8 (clang, lld, llvm-* binutils replacements), compiled from source

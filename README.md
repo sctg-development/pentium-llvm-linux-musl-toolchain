@@ -1,7 +1,7 @@
 # Pentium LLVM / musl toolchain
 
 Pinned, attested and self-contained **C/C++ cross toolchain** for the legacy
-NOVASULF analyser hardware: AMD Geode LX800 (no SSE, no SSE2) and old Celeron
+gen2/gen3 analyser hardware: AMD Geode LX800 (no SSE, no SSE2) and old Celeron
 (no SSE2). It combines **clang + lld 23.1.8, musl 1.2.6, libc++, compiler-rt and
 the Linux 6.18 UAPI headers** and produces `i586-unknown-linux-musl` programs:
 static, 32-bit x86, **with no SSE, SSE2 or CMOV instruction**.

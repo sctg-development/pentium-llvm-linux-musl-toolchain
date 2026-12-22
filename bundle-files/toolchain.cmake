@@ -1,4 +1,4 @@
-# CMake toolchain file for cross-compiling to the legacy NOVASULF hardware.
+# CMake toolchain file for cross-compiling to the legacy gen2/gen3 hardware.
 #
 # Usage:  cmake -DCMAKE_TOOLCHAIN_FILE=<bundle>/share/toolchain.cmake ...
 #

@@ -26,7 +26,7 @@ ARG SHA256_AMD64
 ARG SHA256_ARM64
 
 LABEL org.opencontainers.image.title="Pentium LLVM Linux musl toolchain" \
-      org.opencontainers.image.description="Pinned clang/lld, musl, libc++ and compiler-rt for i586-unknown-linux-musl (no SSE/SSE2), to build C/C++ and Rust for the legacy NOVASULF hardware" \
+      org.opencontainers.image.description="Pinned clang/lld, musl, libc++ and compiler-rt for i586-unknown-linux-musl (no SSE/SSE2), to build C/C++ and Rust for the legacy gen2/gen3 hardware" \
       org.opencontainers.image.source="https://github.com/sctg-development/pentium-llvm-linux-musl-toolchain" \
       org.opencontainers.image.licenses="Apache-2.0 WITH LLVM-exception AND MIT AND GPL-2.0 WITH Linux-syscall-note" \
       org.opencontainers.image.version="${BUNDLE_VERSION}"

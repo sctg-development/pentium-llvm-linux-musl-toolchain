@@ -143,7 +143,11 @@ jobs:
         run: |
           if command -v cygpath >/dev/null; then base=/d/w; else base="$RUNNER_TEMP"; fi
           mkdir -p "$base"
+          # actions/cache is a Node program: it does not understand the Git Bash
+          # form /d/w/llvm and silently saves nothing. It gets a native path.
+          if command -v cygpath >/dev/null; then cache="$(cygpath -m "$base/llvm")"; else cache="$base/llvm"; fi
           {
+            echo "LLVM_CACHE_PATH=$cache"
             echo "LLVM_DIR=$base/llvm"
             echo "WORK_DIR=$base/work"
           } >> "$GITHUB_ENV"
@@ -162,7 +166,7 @@ jobs:
         if: github.ref_type != 'tag'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.LLVM_DIR }}
+          path: ${{ env.LLVM_CACHE_PATH }}
           key: llvm-${{ matrix.host }}-${{ hashFiles('toolchain/versions.env', 'scripts/build-llvm.sh', 'scripts/lib.sh') }}
 
       # The scripts are the single entry point for every host: the YAML only
@@ -184,7 +188,7 @@ jobs:
         if: github.ref_type != 'tag' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.LLVM_DIR }}
+          path: ${{ env.LLVM_CACHE_PATH }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
       # tar preserves the symlinks of the Unix install (clang -> clang-23);

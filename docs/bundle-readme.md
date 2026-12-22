@@ -1,6 +1,6 @@
 # Pentium LLVM / musl toolchain
 
-Self-contained C/C++ cross toolchain for the legacy NOVASULF analyser hardware
+Self-contained C/C++ cross toolchain for the legacy gen2/gen3 analyser hardware
 (AMD Geode LX800, old Celeron): clang + lld + musl libc + libc++ producing
 **static 32-bit x86 Linux binaries with no SSE, no SSE2 and no CMOV**
 (target `i586-unknown-linux-musl`). It needs no network access and no other
