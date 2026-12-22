@@ -78,9 +78,63 @@ log "building the $T sysroot with $("$LLVM/bin/clang" --version | head -n 1)"
 # ---------------------------------------------------------------------------
 # 1. musl libc (static).
 # ---------------------------------------------------------------------------
+# These two functions are here and not in lib.sh on purpose: lib.sh is part of
+# the key of the LLVM cache, so changing it recompiles LLVM on the five hosts.
+# For the same reason lib.sh still has the previous verify_musl_signature, which
+# downloads the signature and is no longer called: remove it with the next change
+# that rebuilds LLVM anyway (a new LLVM_VERSION, for example).
+
+# fetch_musl DEST: download the musl tarball from the first source that answers.
+#
+# musl.libc.org is a single small server and has already failed a build by not
+# answering. The mirrors come first because each dead source costs minutes of
+# connection timeouts. A mirror needs no trust: the sha256 pin and the signature
+# are checked whatever the source. A source with a wrong digest is skipped too.
+fetch_musl() {
+  local dest="$1" name url
+  name="musl-$MUSL_VERSION.tar.gz"
+  for url in \
+    "https://distfiles.alpinelinux.org/distfiles/edge/$name" \
+    "https://sources.buildroot.net/musl/$name" \
+    "$MUSL_SRC_URL"; do
+    # Subshell: fetch_verified ends the script on a wrong digest, and here it
+    # must only end this attempt.
+    if (fetch_verified "$url" "$MUSL_SRC_SHA256" "$dest"); then return 0; fi
+    log "WARNING: $url is not usable, trying the next source"
+  done
+  die "no source provides $name with the pinned digest"
+}
+
+# check_musl_signature TARBALL: check the PGP signature of the musl tarball.
+#
+# The signature and the public key are in toolchain/musl/, so that the check does
+# not depend on musl.libc.org. The key is accepted only if its fingerprint is the
+# pinned MUSL_SIGNING_KEY_FPR. Skipped with a warning when gpg is missing (the
+# sha256 pin still applies); CI runners have gpg.
+check_musl_signature() {
+  local tarball="$1" gnupg status
+  if ! command -v gpg >/dev/null 2>&1; then
+    log "WARNING: gpg not found, musl signature not verified (sha256 pin only)"
+    return 0
+  fi
+  # A throw-away keyring: nothing is added to the user's own one.
+  gnupg="$(mktemp -d)"
+  chmod 700 "$gnupg"
+  GNUPGHOME="$gnupg" gpg --batch --quiet --import "$REPO_ROOT/toolchain/musl/musl.pub"
+  # gpg fails on a bad signature: the decision is taken on its status lines, so
+  # that the error message below is always shown.
+  status="$(GNUPGHOME="$gnupg" gpg --batch --status-fd 1 --verify \
+    "$REPO_ROOT/toolchain/musl/musl-$MUSL_VERSION.tar.gz.asc" "$tarball" 2>/dev/null || true)"
+  rm -rf "$gnupg"
+  # VALIDSIG ends with the fingerprint of the primary key, which is the pin.
+  printf '%s\n' "$status" | grep "VALIDSIG .* $MUSL_SIGNING_KEY_FPR\$" >/dev/null \
+    || die "musl signature is not valid for key $MUSL_SIGNING_KEY_FPR"
+  log "musl signature verified (key $MUSL_SIGNING_KEY_FPR)"
+}
+
 musl_tar="$WORK/musl-$MUSL_VERSION.tar.gz"
-fetch_verified "$MUSL_SRC_URL" "$MUSL_SRC_SHA256" "$musl_tar"
-verify_musl_signature "$musl_tar" "$MUSL_SRC_URL.asc"
+fetch_musl "$musl_tar"
+check_musl_signature "$musl_tar"
 rm -rf "$WORK/musl-src" "$WORK/musl-build"
 mkdir -p "$WORK/musl-src" "$WORK/musl-build"
 tar -xzf "$musl_tar" -C "$WORK/musl-src" --strip-components=1

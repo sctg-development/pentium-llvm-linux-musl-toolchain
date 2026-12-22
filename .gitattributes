@@ -5,3 +5,6 @@
 # cmd.exe mis-parses labels and `set /p` with LF-only files: force CRLF.
 *.cmd  text eol=crlf
 *.ps1  text eol=crlf
+# Signature and key files: same bytes on every host.
+*.asc  text eol=lf
+*.pub  text eol=lf

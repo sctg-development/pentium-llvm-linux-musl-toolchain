@@ -29,6 +29,11 @@ case "$MUSL_SRC_URL" in
   *"/musl-$MUSL_VERSION.tar.gz") ;;
   *) die "MUSL_SRC_URL does not point at MUSL_VERSION=$MUSL_VERSION" ;;
 esac
+# The signature is stored in the repository: a new musl needs its own file, and
+# forgetting it would only show after the LLVM builds.
+for file in "musl-$MUSL_VERSION.tar.gz.asc" musl.pub; do
+  [ -f "$REPO_ROOT/toolchain/musl/$file" ] || die "missing toolchain/musl/$file"
+done
 case "$LINUX_SRC_URL" in
   *"/linux-$LINUX_VERSION.tar.xz") ;;
   *) die "LINUX_SRC_URL does not point at LINUX_VERSION=$LINUX_VERSION" ;;
